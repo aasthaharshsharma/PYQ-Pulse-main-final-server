@@ -948,12 +948,46 @@ async function getUserQuestionStates(userId, questionIds = []) {
     };
   });
 
-  const { data: bookmarks, error: bookmarkError } =
-    await supabaseAdmin
+  // The five lists are independent: they are read together (one round trip
+  // instead of five) and applied below in the same order as before.
+  const [
+    { data: bookmarks, error: bookmarkError },
+    { data: marks, error: marksError },
+    { data: revisionQuestions, error: revisionError },
+    { data: wrongQuestions, error: wrongError },
+    { data: weakTopics, error: weakError },
+  ] = await Promise.all([
+    supabaseAdmin
       .from('bookmarks')
       .select('question_id')
       .eq('user_id', userId)
-      .in('question_id', questionIds);
+      .in('question_id', questionIds),
+
+    supabaseAdmin
+      .from('revision_marks')
+      .select('question_id, marked')
+      .eq('user_id', userId)
+      .eq('marked', true)
+      .in('question_id', questionIds),
+
+    supabaseAdmin
+      .from('revision_questions')
+      .select('question_id, source')
+      .eq('user_id', userId)
+      .in('question_id', questionIds),
+
+    supabaseAdmin
+      .from('wrong_questions')
+      .select('question_id')
+      .eq('user_id', userId)
+      .in('question_id', questionIds),
+
+    supabaseAdmin
+      .from('weak_topics')
+      .select('question_id')
+      .eq('user_id', userId)
+      .in('question_id', questionIds),
+  ]);
 
   if (bookmarkError) throw bookmarkError;
 
@@ -964,14 +998,6 @@ async function getUserQuestionStates(userId, questionIds = []) {
     }
   }
 
-  const { data: marks, error: marksError } =
-    await supabaseAdmin
-      .from('revision_marks')
-      .select('question_id, marked')
-      .eq('user_id', userId)
-      .eq('marked', true)
-      .in('question_id', questionIds);
-
   if (marksError) throw marksError;
 
   for (const row of marks || []) {
@@ -981,13 +1007,6 @@ async function getUserQuestionStates(userId, questionIds = []) {
       result[row.question_id].sources.push('manual');
     }
   }
-
-  const { data: revisionQuestions, error: revisionError } =
-    await supabaseAdmin
-      .from('revision_questions')
-      .select('question_id, source')
-      .eq('user_id', userId)
-      .in('question_id', questionIds);
 
   if (revisionError) throw revisionError;
 
@@ -1001,13 +1020,6 @@ async function getUserQuestionStates(userId, questionIds = []) {
     }
   }
 
-  const { data: wrongQuestions, error: wrongError } =
-    await supabaseAdmin
-      .from('wrong_questions')
-      .select('question_id')
-      .eq('user_id', userId)
-      .in('question_id', questionIds);
-
   if (wrongError) throw wrongError;
 
   for (const row of wrongQuestions || []) {
@@ -1015,13 +1027,6 @@ async function getUserQuestionStates(userId, questionIds = []) {
       result[row.question_id].sources.push('wrong');
     }
   }
-
-  const { data: weakTopics, error: weakError } =
-    await supabaseAdmin
-      .from('weak_topics')
-      .select('question_id')
-      .eq('user_id', userId)
-      .in('question_id', questionIds);
 
   if (weakError) throw weakError;
 
@@ -1352,14 +1357,33 @@ async function resolveScoringForSession(body, setId) {
   return row || null;
 }
 
-async function loadSession(sessionId, userId) {
-  const { data: session, error: sessionError } =
-    await supabaseAdmin
-      .from('sessions')
-      .select('*')
-      .eq('id', sessionId)
-      .eq('user_id', userId)
-      .maybeSingle();
+// `preloaded` (optional): { session, sessionQuestions } rows the caller has
+// just read or written (submit), so they are not read a second time.
+async function loadSession(sessionId, userId, preloaded = {}) {
+  // The session and its questions are read together (one round trip, not two).
+  const [sessionRead, questionsRead] = await Promise.all([
+    preloaded.session
+      ? { data: preloaded.session, error: null }
+      : supabaseAdmin
+          .from('sessions')
+          .select('*')
+          .eq('id', sessionId)
+          .eq('user_id', userId)
+          .maybeSingle(),
+
+    preloaded.sessionQuestions
+      ? { data: preloaded.sessionQuestions, error: null }
+      : supabaseAdmin
+          .from('session_questions')
+          .select(`
+            *,
+            question:questions(*)
+          `)
+          .eq('session_id', sessionId)
+          .order('position', { ascending: true }),
+  ]);
+
+  const { data: session, error: sessionError } = sessionRead;
 
   if (sessionError) throw sessionError;
 
@@ -1367,15 +1391,7 @@ async function loadSession(sessionId, userId) {
     return null;
   }
 
-  const { data: sessionQuestions, error: questionsError } =
-    await supabaseAdmin
-      .from('session_questions')
-      .select(`
-        *,
-        question:questions(*)
-      `)
-      .eq('session_id', sessionId)
-      .order('position', { ascending: true });
+  const { data: sessionQuestions, error: questionsError } = questionsRead;
 
   if (questionsError) throw questionsError;
 
@@ -1383,31 +1399,33 @@ async function loadSession(sessionId, userId) {
     (x) => x.question_id
   );
 
-  const states = await getUserQuestionStates(
-    userId,
-    questionIds
-  );
-
   const includeAnswer =
     session.status === 'COMPLETED' ||
     session.is_submitted === true;
 
+  // The user's saved flags and the stored answers are read together.
+  const [states, answersRead] = await Promise.all([
+    getUserQuestionStates(
+      userId,
+      questionIds
+    ),
+
+    includeAnswer && questionIds.length
+      ? supabaseAdmin
+          .from('session_answers')
+          .select('question_id,answer,is_correct,marks,answered_at')
+          .eq('session_id', sessionId)
+          .in('question_id', questionIds)
+      : { data: [], error: null },
+  ]);
+
   // Answers are stored separately from session_questions. Joining them here
   // is what makes result/review pages show the real correctness and marks.
   const answerMap = {};
-  if (includeAnswer && questionIds.length) {
-    const { data: answers, error: answersError } =
-      await supabaseAdmin
-        .from('session_answers')
-        .select('question_id,answer,is_correct,marks,answered_at')
-        .eq('session_id', sessionId)
-        .in('question_id', questionIds);
+  if (answersRead.error) throw answersRead.error;
 
-    if (answersError) throw answersError;
-
-    for (const answer of answers || []) {
-      answerMap[answer.question_id] = answer;
-    }
+  for (const answer of answersRead.data || []) {
+    answerMap[answer.question_id] = answer;
   }
 
   const questions = (sessionQuestions || []).map((row) => ({
@@ -1923,79 +1941,119 @@ async function applyAnswer(
 |--------------------------------------------------------------------------
 */
 
-async function saveWrongQuestion(userId, questionId) {
+// Wrong answers of a submitted session go to the revision list (wrong_questions):
+// a question seen before gets attempt_count + 1, a new one is added with 1.
+// One read and one write per kind for the whole session (it used to be two
+// queries one after another for every wrong question).
+async function saveWrongQuestions(userId, questionIds) {
+  const ids = [...new Set((questionIds || []).filter(Boolean))];
+
+  if (!ids.length) return;
+
   const { data: existing, error: lookupError } = await supabaseAdmin
     .from('wrong_questions')
-    .select('id, attempt_count')
+    .select('id, question_id, attempt_count')
     .eq('user_id', userId)
-    .eq('question_id', questionId)
-    .limit(1)
-    .maybeSingle();
+    .in('question_id', ids);
 
   if (lookupError) throw lookupError;
 
-  if (existing) {
-    const { error: updateError } = await supabaseAdmin
-      .from('wrong_questions')
-      .update({
-        attempt_count: Number(existing.attempt_count || 0) + 1,
-        last_wrong_at: now(),
-      })
-      .eq('id', existing.id);
+  const at = now();
+  const found = new Set();
+  const writes = [];
 
-    if (updateError) throw updateError;
-    return;
+  for (const row of existing || []) {
+    // Same as before: one row per question is counted up.
+    if (found.has(row.question_id)) continue;
+    found.add(row.question_id);
+
+    writes.push(
+      supabaseAdmin
+        .from('wrong_questions')
+        .update({
+          attempt_count: Number(row.attempt_count || 0) + 1,
+          last_wrong_at: at,
+        })
+        .eq('id', row.id)
+    );
   }
 
-  const { error: insertError } = await supabaseAdmin
-    .from('wrong_questions')
-    .insert({
+  const fresh = ids
+    .filter((id) => !found.has(id))
+    .map((id) => ({
       user_id: userId,
-      question_id: questionId,
+      question_id: id,
       attempt_count: 1,
-      last_wrong_at: now(),
-    });
+      last_wrong_at: at,
+    }));
 
-  if (insertError) throw insertError;
+  if (fresh.length) {
+    writes.push(
+      supabaseAdmin
+        .from('wrong_questions')
+        .insert(fresh)
+    );
+  }
+
+  const results = await Promise.all(writes);
+
+  for (const { error: writeError } of results) {
+    if (writeError) throw writeError;
+  }
 }
 
+// Scores a session and returns it with every answer revealed (null when the
+// session is not this user's). Database work is done in a few round trips
+// that run side by side, instead of one query per question.
 async function submitSession(sessionId, userId) {
-  const { data: session, error: sessionError } =
-    await supabaseAdmin
+  // The session and its questions (full rows: the answer sent back needs them).
+  const [sessionRead, rowsRead] = await Promise.all([
+    supabaseAdmin
       .from('sessions')
       .select('*')
       .eq('id', sessionId)
       .eq('user_id', userId)
-      .single();
+      .maybeSingle(),
 
-  if (sessionError) throw sessionError;
-
-  if (session.is_submitted) {
-    return loadSession(sessionId, userId);
-  }
-
-  const { data: rows, error: rowsError } =
-    await supabaseAdmin
+    supabaseAdmin
       .from('session_questions')
       .select(`
         *,
-        question:questions(
-          id,
-          question_id,
-          correct_option
-        )
+        question:questions(*)
       `)
       .eq('session_id', sessionId)
       .order('position', {
         ascending: true,
-      });
+      }),
+  ]);
+
+  const { data: session, error: sessionError } = sessionRead;
+
+  if (sessionError) throw sessionError;
+
+  if (!session) return null;
+
+  const { data: rows, error: rowsError } = rowsRead;
 
   if (rowsError) throw rowsError;
+
+  if (session.is_submitted) {
+    return loadSession(sessionId, userId, {
+      session,
+      sessionQuestions: rows || [],
+    });
+  }
+
+  const sc = sessionScoring(session);
+  const answeredAt = now();
 
   let correct = 0;
   let wrong = 0;
   let unanswered = 0;
   let timeSpent = 0;
+
+  const wrongIds = [];
+  const answerRows = new Map();
 
   for (const row of rows || []) {
     timeSpent += Number(row.time_spent || 0);
@@ -2013,14 +2071,21 @@ async function submitSession(sessionId, userId) {
       correct++;
     } else {
       wrong++;
-
-      await saveWrongQuestion(userId, row.question_id);
+      wrongIds.push(row.question_id);
     }
+
+    // Final answers / marks (one row per question).
+    answerRows.set(row.question_id, {
+      session_id: sessionId,
+      question_id: row.question_id,
+      answer: row.user_answer,
+      is_correct: isCorrect,
+      marks: sc ? (isCorrect ? sc.correctMarks : sc.wrongMarks) : 0,
+      answered_at: answeredAt,
+    });
   }
 
   const total = rows?.length || 0;
-
-  const sc = sessionScoring(session);
 
   // With a scoring pattern: marks (right x correct + wrong x negative + skipped x skip).
   // Without one there are no marks, only accuracy.
@@ -2038,10 +2103,10 @@ async function submitSession(sessionId, userId) {
       : 0;
 
   /*
-   * Update session.
+   * Session result, final answers and the revision list are saved together.
    */
-  const { error: updateError } =
-    await supabaseAdmin
+  const [updated, savedAnswers] = await Promise.all([
+    supabaseAdmin
       .from('sessions')
       .update({
         status: 'COMPLETED',
@@ -2064,41 +2129,71 @@ async function submitSession(sessionId, userId) {
         total_unanswered: unanswered,
       })
       .eq('id', sessionId)
+      .eq('user_id', userId)
+      .select('*')
+      .maybeSingle(),
+
+    answerRows.size
+      ? supabaseAdmin
+          .from('session_answers')
+          .upsert([...answerRows.values()], {
+            onConflict:
+              'session_id,question_id',
+          })
+      : { error: null },
+
+    saveWrongQuestions(userId, wrongIds),
+  ]);
+
+  if (updated.error) throw updated.error;
+  if (savedAnswers.error) throw savedAnswers.error;
+
+  return loadSession(sessionId, userId, {
+    session: updated.data || null,
+    sessionQuestions: rows || [],
+  });
+}
+
+// Removes an unfinished session together with its questions and the answers
+// saved in it (Hub "Ongoing Test" cross). The session row is deleted first:
+// with ON DELETE CASCADE that one statement removes everything at once. If the
+// question rows block it (no cascade), they are removed first and the session
+// after them.
+async function deleteUnfinishedSession(sessionId, userId) {
+  const dropSession = () =>
+    supabaseAdmin
+      .from('sessions')
+      .delete()
+      .eq('id', sessionId)
       .eq('user_id', userId);
 
-  if (updateError) throw updateError;
-
-  /*
-   * Save final answers / marks.
-   */
-  for (const row of rows || []) {
-    if (row.user_answer == null) continue;
-
-    const isCorrect =
-      row.user_answer ===
-      row.question.correct_option;
-
-    const { error: answerError } = await supabaseAdmin
+  const dropRows = async () => {
+    const { error: answersError } = await supabaseAdmin
       .from('session_answers')
-      .upsert(
-        {
-          session_id: sessionId,
-          question_id: row.question_id,
-          answer: row.user_answer,
-          is_correct: isCorrect,
-          marks: sc ? (isCorrect ? sc.correctMarks : sc.wrongMarks) : 0,
-          answered_at: now(),
-        },
-        {
-          onConflict:
-            'session_id,question_id',
-        }
-      );
+      .delete()
+      .eq('session_id', sessionId);
 
-    if (answerError) throw answerError;
+    if (answersError) throw answersError;
+
+    const { error: questionsError } = await supabaseAdmin
+      .from('session_questions')
+      .delete()
+      .eq('session_id', sessionId);
+
+    if (questionsError) throw questionsError;
+  };
+
+  let { error: deleteError } = await dropSession();
+
+  if (deleteError && deleteError.code === '23503') {
+    await dropRows();
+    ({ error: deleteError } = await dropSession());
+  } else if (!deleteError) {
+    // Without a foreign key the rows would stay behind: remove them too.
+    await dropRows();
   }
 
-  return loadSession(sessionId, userId);
+  if (deleteError) throw deleteError;
 }
 
 /*
@@ -2212,14 +2307,15 @@ app.post('/auth/refresh', async (req, res) => {
 
 app.post('/auth/signup', async (req, res) => {
   try {
-    const { email, password, name } = req.body || {};
+    const { email, password, name, mobile } = req.body || {};
     if (!email || !password) {
       return error(res, 400, 'Email and password are required.', 'auth_missing_fields');
     }
+    const cleanMobile = String(mobile || '').replace(/\D/g, '').slice(-10) || null;
     const { data, error: authError } = await supabaseAdmin.auth.signUp({
       email,
       password,
-      options: { data: { name: name || null } },
+      options: { data: { name: name || null, mobile: cleanMobile } },
     });
     if (authError) {
       return error(res, 400, authError.message, 'auth_signup_failed');
@@ -2237,6 +2333,82 @@ app.post('/auth/signup', async (req, res) => {
   } catch (e) {
     console.error(e);
     return error(res, 500, e.message, 'auth_signup_error');
+  }
+});
+
+// Sign up email code: the 6-digit {{ .Token }} from the "Confirm signup" email.
+// Returns the same shape as /auth/login so the app is signed in at once.
+app.post('/auth/verify-otp', async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim();
+    const token = String(req.body?.token || '').replace(/\s/g, '');
+    const type = ['signup', 'email', 'recovery', 'magiclink'].includes(req.body?.type) ? req.body.type : 'signup';
+    if (!email || !/^\d{6,10}$/.test(token)) {
+      return error(res, 400, 'Enter the code from your email.', 'auth_missing_fields');
+    }
+    const { data, error: otpError } = await supabaseAuth.auth.verifyOtp({ email, token, type });
+    if (otpError || !data?.session || !data?.user) {
+      const msg = otpError?.message || 'Incorrect code.';
+      const expired = /expired/i.test(msg);
+      return error(res, 400, expired ? 'This code has expired.' : msg, expired ? 'auth_otp_expired' : 'auth_otp_invalid');
+    }
+    const profile = await getProfile(data.user.id);
+    const isAdmin = getAdminEmails().length > 0 && isAdminEmail(data.user.email);
+    return response(res, {
+      user: {
+        id: data.user.id,
+        email: data.user.email,
+        name: profile?.name || data.user.user_metadata?.name || null,
+        avatarUrl: profile?.avatar_url || null,
+        isAdmin,
+      },
+      accessToken: data.session.access_token,
+      refreshToken: data.session.refresh_token,
+      expiresAt: data.session.expires_at || null,
+      expiresIn: data.session.expires_in || null,
+    });
+  } catch (e) {
+    console.error('Auth verify-otp error:', e);
+    return error(res, 500, e.message, 'auth_verify_error');
+  }
+});
+
+// Sends the sign up email (with the code) again.
+app.post('/auth/resend-verification', async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim();
+    if (!email) return error(res, 400, 'Email is required.', 'auth_missing_fields');
+    const { error: resendError } = await supabaseAuth.auth.resend({ type: 'signup', email });
+    if (resendError) {
+      return error(res, 400, resendError.message, 'auth_resend_failed');
+    }
+    return response(res, { sent: true });
+  } catch (e) {
+    console.error('Auth resend error:', e);
+    return error(res, 500, e.message, 'auth_resend_error');
+  }
+});
+
+// Sends the password reset email. Always answers "sent" so emails cannot be probed.
+app.post('/auth/forgot-password', async (req, res) => {
+  try {
+    const email = String(req.body?.email || '').trim();
+    if (!email) return error(res, 400, 'Email is required.', 'auth_missing_fields');
+    const redirectTo = process.env.PASSWORD_RESET_REDIRECT_URL || undefined;
+    const { error: resetError } = await supabaseAuth.auth.resetPasswordForEmail(
+      email,
+      redirectTo ? { redirectTo } : undefined
+    );
+    if (resetError) {
+      console.error('Auth forgot-password error:', resetError.message);
+      if (/rate|too many/i.test(resetError.message)) {
+        return error(res, 429, 'Please wait a minute before asking again.', 'auth_rate_limited');
+      }
+    }
+    return response(res, { sent: true });
+  } catch (e) {
+    console.error('Auth forgot-password error:', e);
+    return error(res, 500, e.message, 'auth_forgot_error');
   }
 });
 
@@ -10064,21 +10236,14 @@ app.post(
   auth,
   async (req, res) => {
     try {
-      const { data: session } =
-        await supabaseAdmin
-          .from('sessions')
-          .select('id')
-          .eq(
-            'id',
-            req.params.sessionId
-          )
-          .eq(
-            'user_id',
-            req.user.id
-          )
-          .maybeSingle();
+      // submitSession checks that the session is this user's (null = not found).
+      const result =
+        await submitSession(
+          req.params.sessionId,
+          req.user.id
+        );
 
-      if (!session) {
+      if (!result) {
         return error(
           res,
           404,
@@ -10086,12 +10251,6 @@ app.post(
           'session_not_found'
         );
       }
-
-      const result =
-        await submitSession(
-          req.params.sessionId,
-          req.user.id
-        );
 
       return response(res, {
         session: result,
@@ -10165,6 +10324,79 @@ app.post(
         500,
         e.message,
         'session_resume_error'
+      );
+    }
+  }
+);
+
+/*
+|--------------------------------------------------------------------------
+| REMOVE AN UNFINISHED SESSION
+|--------------------------------------------------------------------------
+| The cross on the Hub "Ongoing Test" card: the user does not want to finish
+| this test. Only unfinished sessions can be removed (a submitted test, its
+| result and its history always stay).
+*/
+
+app.post(
+  '/api/sessions/:sessionId/discard',
+  auth,
+  async (req, res) => {
+    try {
+      const { data: session, error: findError } =
+        await supabaseAdmin
+          .from('sessions')
+          .select('id,status,is_submitted')
+          .eq(
+            'id',
+            req.params.sessionId
+          )
+          .eq(
+            'user_id',
+            req.user.id
+          )
+          .maybeSingle();
+
+      if (findError) throw findError;
+
+      if (!session) {
+        return error(
+          res,
+          404,
+          'Session not found.',
+          'session_not_found'
+        );
+      }
+
+      if (
+        session.is_submitted ||
+        session.status === 'COMPLETED'
+      ) {
+        return error(
+          res,
+          400,
+          'A submitted test cannot be removed.',
+          'session_completed'
+        );
+      }
+
+      await deleteUnfinishedSession(
+        session.id,
+        req.user.id
+      );
+
+      return response(res, {
+        removed: true,
+        id: session.id,
+      });
+    } catch (e) {
+      console.error('Session discard error:', e);
+
+      return error(
+        res,
+        500,
+        e.message || 'Unable to remove this test.',
+        'session_discard_error'
       );
     }
   }
