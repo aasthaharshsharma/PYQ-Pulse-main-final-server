@@ -2154,46 +2154,86 @@ async function submitSession(sessionId, userId) {
   });
 }
 
-// Removes an unfinished session together with its questions and the answers
-// saved in it (Hub "Ongoing Test" cross). The session row is deleted first:
-// with ON DELETE CASCADE that one statement removes everything at once. If the
-// question rows block it (no cascade), they are removed first and the session
-// after them.
-async function deleteUnfinishedSession(sessionId, userId) {
-  const dropSession = () =>
-    supabaseAdmin
-      .from('sessions')
-      .delete()
-      .eq('id', sessionId)
-      .eq('user_id', userId);
+// Removes unfinished sessions together with their questions and the answers
+// saved in them (Ongoing Tests page: Dismiss / Dismiss all). The session rows
+// are deleted first: with ON DELETE CASCADE that one statement removes
+// everything at once. If the question rows block it (no cascade), they are
+// removed first and the sessions after them.
+async function deleteUnfinishedSessions(sessionIds, userId) {
+  const ids = [...new Set((sessionIds || []).filter(Boolean))];
 
-  const dropRows = async () => {
-    const { error: answersError } = await supabaseAdmin
-      .from('session_answers')
-      .delete()
-      .eq('session_id', sessionId);
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
 
-    if (answersError) throw answersError;
+    const dropSessions = () =>
+      supabaseAdmin
+        .from('sessions')
+        .delete()
+        .in('id', chunk)
+        .eq('user_id', userId);
 
-    const { error: questionsError } = await supabaseAdmin
-      .from('session_questions')
-      .delete()
-      .eq('session_id', sessionId);
+    const dropRows = async () => {
+      const { error: answersError } = await supabaseAdmin
+        .from('session_answers')
+        .delete()
+        .in('session_id', chunk);
 
-    if (questionsError) throw questionsError;
-  };
+      if (answersError) throw answersError;
 
-  let { error: deleteError } = await dropSession();
+      const { error: questionsError } = await supabaseAdmin
+        .from('session_questions')
+        .delete()
+        .in('session_id', chunk);
 
-  if (deleteError && deleteError.code === '23503') {
-    await dropRows();
-    ({ error: deleteError } = await dropSession());
-  } else if (!deleteError) {
-    // Without a foreign key the rows would stay behind: remove them too.
-    await dropRows();
+      if (questionsError) throw questionsError;
+    };
+
+    let { error: deleteError } = await dropSessions();
+
+    if (deleteError && deleteError.code === '23503') {
+      await dropRows();
+      ({ error: deleteError } = await dropSessions());
+    } else if (!deleteError) {
+      // Without a foreign key the rows would stay behind: remove them too.
+      await dropRows();
+    }
+
+    if (deleteError) throw deleteError;
   }
+}
 
-  if (deleteError) throw deleteError;
+async function deleteUnfinishedSession(sessionId, userId) {
+  return deleteUnfinishedSessions([sessionId], userId);
+}
+
+// Before v26 the resume route put submitted tests back to IN_PROGRESS, so a
+// finished test could come back as "Ongoing" on the Hub. Such a test still has
+// its submitted_at and its result: it is a finished test and goes back to
+// COMPLETED (never deleted, the result stays in the history).
+function reopenedAfterSubmit(row) {
+  return (
+    !!row &&
+    row.status === 'IN_PROGRESS' &&
+    row.is_submitted !== true &&
+    !!row.submitted_at
+  );
+}
+
+async function restoreSubmittedSessions(sessionIds, userId) {
+  const ids = [...new Set((sessionIds || []).filter(Boolean))];
+
+  if (!ids.length) return;
+
+  const { error: updateError } = await supabaseAdmin
+    .from('sessions')
+    .update({
+      status: 'COMPLETED',
+      is_submitted: true,
+    })
+    .in('id', ids)
+    .eq('user_id', userId);
+
+  if (updateError) throw updateError;
 }
 
 /*
@@ -9990,8 +10030,42 @@ app.get(
 
       if (dbError) throw dbError;
 
+      let rows = data || [];
+      const reopened = rows.filter(reopenedAfterSubmit);
+
+      if (reopened.length) {
+        try {
+          await restoreSubmittedSessions(
+            reopened.map((row) => row.id),
+            req.user.id
+          );
+
+          const fixed = new Set(
+            reopened.map((row) => row.id)
+          );
+
+          rows = rows
+            .map((row) =>
+              fixed.has(row.id)
+                ? {
+                    ...row,
+                    status: 'COMPLETED',
+                    is_submitted: true,
+                  }
+                : row
+            )
+            .filter(
+              (row) =>
+                !req.query.status ||
+                row.status === req.query.status
+            );
+        } catch (e) {
+          console.error('Session restore error:', e);
+        }
+      }
+
       return response(res, {
-        sessions: (data || []).map(
+        sessions: rows.map(
           historyFromSession
         ),
       });
@@ -10279,6 +10353,60 @@ app.post(
   auth,
   async (req, res) => {
     try {
+      const { data: current, error: findError } =
+        await supabaseAdmin
+          .from('sessions')
+          .select('id,status,is_submitted,submitted_at')
+          .eq(
+            'id',
+            req.params.sessionId
+          )
+          .eq(
+            'user_id',
+            req.user.id
+          )
+          .maybeSingle();
+
+      if (findError) throw findError;
+
+      if (reopenedAfterSubmit(current)) {
+        await restoreSubmittedSessions(
+          [current.id],
+          req.user.id
+        );
+
+        return response(res, {
+          session: await loadSession(
+            current.id,
+            req.user.id
+          ),
+        });
+      }
+
+      if (!current) {
+        return error(
+          res,
+          404,
+          'Session not found.',
+          'session_not_found'
+        );
+      }
+
+      // A submitted test is never opened again: it used to be put back to
+      // IN_PROGRESS here, so a finished test came back as "Ongoing" on the Hub.
+      // It is sent back as it is (with its result).
+      if (
+        current.is_submitted ||
+        current.status === 'COMPLETED'
+      ) {
+        return response(res, {
+          session: await loadSession(
+            current.id,
+            req.user.id
+          ),
+        });
+      }
+
       const { data: session, error: dbError } =
         await supabaseAdmin
           .from('sessions')
@@ -10289,7 +10417,7 @@ app.post(
           })
           .eq(
             'id',
-            req.params.sessionId
+            current.id
           )
           .eq(
             'user_id',
@@ -10331,6 +10459,70 @@ app.post(
 
 /*
 |--------------------------------------------------------------------------
+| REMOVE ALL UNFINISHED SESSIONS
+|--------------------------------------------------------------------------
+| Ongoing Tests page, "Dismiss all": every test of this user that is still in
+| progress is removed (found here on the server, so none is left behind even
+| if the app's list was old). Submitted tests always stay.
+*/
+
+app.post(
+  '/api/sessions/discard-unfinished',
+  auth,
+  async (req, res) => {
+    try {
+      const { data: rows, error: findError } =
+        await supabaseAdmin
+          .from('sessions')
+          .select('id,status,is_submitted,submitted_at')
+          .eq('user_id', req.user.id)
+          .eq('status', 'IN_PROGRESS');
+
+      if (findError) throw findError;
+
+      const open = (rows || []).filter(
+        (row) => row.is_submitted !== true
+      );
+
+      // A test that was submitted before keeps its result (back to COMPLETED).
+      const restored = open
+        .filter(reopenedAfterSubmit)
+        .map((row) => row.id);
+
+      const ids = open
+        .filter((row) => !reopenedAfterSubmit(row))
+        .map((row) => row.id);
+
+      await restoreSubmittedSessions(
+        restored,
+        req.user.id
+      );
+
+      await deleteUnfinishedSessions(
+        ids,
+        req.user.id
+      );
+
+      return response(res, {
+        removed: ids.length + restored.length,
+        ids: [...ids, ...restored],
+        restored,
+      });
+    } catch (e) {
+      console.error('Session discard-all error:', e);
+
+      return error(
+        res,
+        500,
+        e.message || 'Unable to remove the tests.',
+        'session_discard_all_error'
+      );
+    }
+  }
+);
+
+/*
+|--------------------------------------------------------------------------
 | REMOVE AN UNFINISHED SESSION
 |--------------------------------------------------------------------------
 | The cross on the Hub "Ongoing Test" card: the user does not want to finish
@@ -10346,7 +10538,7 @@ app.post(
       const { data: session, error: findError } =
         await supabaseAdmin
           .from('sessions')
-          .select('id,status,is_submitted')
+          .select('id,status,is_submitted,submitted_at')
           .eq(
             'id',
             req.params.sessionId
@@ -10358,6 +10550,20 @@ app.post(
           .maybeSingle();
 
       if (findError) throw findError;
+
+      if (reopenedAfterSubmit(session)) {
+        // Submitted before: leaves the ongoing list, its result is kept.
+        await restoreSubmittedSessions(
+          [session.id],
+          req.user.id
+        );
+
+        return response(res, {
+          removed: true,
+          id: session.id,
+          restored: true,
+        });
+      }
 
       if (!session) {
         return error(
